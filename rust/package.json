@@ -1,0 +1,13 @@
+{
+  "name": "al-fardan-trading-core-rust",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rust crate package.json — only exists so @napi-rs/cli can find its config.",
+  "napi": {
+    "name": "al-fardan-trading-core",
+    "triples": {
+      "defaults": true,
+      "additional": []
+    }
+  }
+}

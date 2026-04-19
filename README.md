@@ -1,117 +1,159 @@
 # Al-Fardan Trading Engine
 
 Institutional-grade matching engine for the Al-Fardan Q9 digital-asset platform.
-Pure TypeScript, zero external services, deterministic, and fully unit-tested.
-
-This is the **core system** — the matching engine itself. API / persistence /
-CRM-integration / market-data feeds live in separate packages that will be
-added in subsequent sessions.
+**Rust core** (matching / order book) with a thin **TypeScript API layer**
+(Fastify REST + WebSocket). Deterministic, decimal-exact, fully tested
+(23 Rust + 35 TypeScript tests).
 
 ## What it does today
 
 - **Price-time priority order book** per symbol (BTC-USD, ETH-USD, …).
 - **LIMIT** + **MARKET** orders with **GTC / IOC / FOK** time-in-force.
 - **Self-trade prevention** policies: `REJECT_TAKER` / `CANCEL_MAKER` / `DECREMENT`.
-- **Arbitrary-precision decimals** (via `decimal.js`) — no float-math bugs.
-- **Event stream** — every accept/trade/update/cancel is emitted for downstream
-  persistence, websocket broadcast, metrics, audit.
-- **Single-threaded, deterministic** — given the same inputs, produces the same
-  trades + book state every time. Makes replay + auditing trivial.
+- **Arbitrary-precision decimals** (`rust_decimal` in the core,
+  `decimal.js` at the edge) — no float-math bugs.
+- **Fastify REST API** — submit / cancel / lookup orders; book snapshots.
+- **WebSocket feed** — live engine events + book snapshots per symbol.
+- **JWT auth** sharing the CRM's `JWT_SECRET` — users sign in once and
+  the `/dashboard/trade` page just works.
+- **Single-threaded, deterministic** — same inputs produce identical
+  trades + book state. Makes replay + auditing trivial.
 
 ## Architecture
 
 ```
+rust/
+├── Cargo.toml
+├── build.rs                     napi-build bootstrap
+└── src/
+    ├── lib.rs                   NAPI facade — TradingEngine class
+    ├── types.rs                 Order / Trade / enums (napi-object, napi-string_enum)
+    ├── orderbook.rs             price-time priority book (BTreeMap + VecDeque)
+    ├── matching.rs              pure matching algorithm (LIMIT/MARKET/IOC/FOK/STP)
+    └── tests.rs                 23 Rust unit tests
+
+native/                          .node binary + generated d.ts (produced by build:rust)
+
 src/
-├── index.ts                       public exports
-└── core/
-    ├── types.ts                   Order / Trade / Side / OrderType / TIF / events
-    ├── orderbook.ts               price-time priority book (binary-search + linked lists)
-    ├── matching.ts                pure matching algorithm (stateless, deterministic)
-    ├── engine.ts                  TradingEngine (one book per symbol + event emitter)
+├── index.ts                     public exports
+├── core/
+│   ├── types.ts                 TS domain types (Decimal-based)
+│   ├── native.ts                NAPI loader
+│   ├── engine.ts                wrapper — Decimal<->string, events
+│   └── __tests__/
+│       └── engine.test.ts       26 engine tests
+└── api/
+    ├── server.ts                Fastify bootstrap + shutdown
+    ├── config.ts                env-driven config
+    ├── auth.ts                  JWT verify + Fastify preHandler
+    ├── hub.ts                   in-process pub/sub for WS fan-out
+    ├── routes.ts                REST endpoints
+    ├── ws.ts                    WebSocket fan-out
+    ├── serialize.ts             Decimal -> wire string helpers
     └── __tests__/
-        └── engine.test.ts         26 tests covering every path
+        └── api.test.ts          9 integration tests
 ```
 
-### Why TypeScript and not Rust?
-For the matching engine specifically, Rust would give us zero-GC latency and
-predictable tail-latency — both nice properties. But:
+### Why Rust core + TypeScript API?
 
-- Node handles hundreds-to-thousands of orders/sec per thread comfortably, which
-  covers years of expected volume for a private-venue GCC custodian.
-- TypeScript matches the CRM / chatbot / marketing-site stack — one language
-  to maintain, easier for Abdul to extend.
-- When we hit scale limits, we migrate this engine behind the same `TradingEngine`
-  interface to a Rust microservice. The event-stream contract doesn't change.
+The matching core is the hot path — cache-friendly, allocation-sensitive, and
+latency-critical. Rust gives us:
 
-## Quick start
+- Predictable tail latency (no GC pauses).
+- Zero-cost abstractions — the core compiles to tight code without needing
+  to fight a JIT.
+- True fixed-precision decimal via `rust_decimal` (28-digit, 16 bytes, exact).
+
+The API layer sits at the network edge. TypeScript + Fastify gives us:
+
+- Shared vocabulary with the CRM — same `JWT_SECRET`, same session model.
+- Fast iteration on routing / validation / socket handling.
+- A thin wrapper that does Decimal↔string conversion across the FFI and
+  exposes the same public surface the TS tests were written against.
+
+## Build + run
 
 ```bash
-npm install        # one-time
-npm test           # run 26 unit tests
-npm run typecheck  # strict TypeScript
-npm run build      # emit .d.ts + .js into ./dist
+# Prerequisites:
+#   - Rust (MSVC toolchain on Windows; stable on macOS/Linux)
+#   - Node 20+
+#   - npm
+
+npm install                # JS deps
+npm run build:rust         # compile Rust -> native/al-fardan-trading-core.<triple>.node
+npm run build:ts           # compile TS   -> dist/
+npm test                   # 23 Rust + 35 TS tests
+
+# Start the API server (after a successful build):
+cp .env.example .env       # then edit JWT_SECRET + CORS_ORIGINS
+npm run api                # listens on $HOST:$PORT (defaults to 0.0.0.0:4010)
 ```
 
-## Usage sketch
+### Dev loop
 
-```ts
-import Decimal from 'decimal.js';
-import { TradingEngine } from '@al-fardan/trading';
-
-const engine = new TradingEngine({ stpPolicy: 'REJECT_TAKER' });
-
-// subscribe to events
-engine.on((ev) => {
-  if (ev.type === 'TRADE') console.log(`Trade: ${ev.trade.quantity} @ ${ev.trade.price}`);
-});
-
-// Seller puts a resting LIMIT on the book
-engine.submit({
-  userId: 'alice',
-  symbol: 'BTC-USD',
-  side: 'SELL',
-  type: 'LIMIT',
-  tif: 'GTC',
-  price: new Decimal('70000'),
-  quantity: new Decimal('1'),
-});
-
-// Buyer crosses — produces a trade
-const res = engine.submit({
-  userId: 'bob',
-  symbol: 'BTC-USD',
-  side: 'BUY',
-  type: 'MARKET',
-  tif: 'IOC',
-  quantity: new Decimal('0.5'),
-});
-
-console.log(res.trades);         // [ { price: 70000, quantity: 0.5, ... } ]
-console.log(res.order.status);   // 'FILLED'
-console.log(engine.snapshot('BTC-USD').asks);
+```bash
+npm run test:watch         # vitest in watch mode
+npm run build:rust:debug   # non-release Rust build (faster)
 ```
 
-## Roadmap (next sessions)
+## REST API
 
-### Phase 2 — API + persistence
-- [ ] REST API (Fastify + Zod validation): `POST /orders`, `DELETE /orders/:id`,
-      `GET /book/:symbol`, `GET /trades/:symbol`.
-- [ ] WebSocket feed: live book deltas + trade prints.
-- [ ] Postgres append-only journal of every `EngineEvent` for replay + audit.
-- [ ] Boot-time replay: on restart, re-play journal into a fresh engine so
-      state is recovered exactly.
+All routes below `/health` require `Authorization: Bearer <jwt>` —
+signed with the same `JWT_SECRET` the CRM uses. `userId` in the
+token payload is always the order's owner.
 
-### Phase 3 — CRM integration
-- [ ] JWT auth using the CRM's session-signing key (shared secret).
-- [ ] Fireblocks MPC settlement: on TRADE event, initiate internal-transfer
-      between user sub-accounts within a single Fireblocks structure.
-- [ ] Balance + holdings sync back to the CRM's Mongo collections.
-- [ ] Dashboard page at `/dashboard/trade` consuming the WS feed.
+```
+GET    /health                           unauth — liveness
+GET    /symbols                          known symbols
+GET    /book/:symbol?depth=20            top-of-book snapshot
+GET    /orders/:symbol/:id               lookup own order (admin = any)
+POST   /orders                           submit a new order
+DELETE /orders/:symbol/:id               cancel a resting order
+```
 
-### Phase 4 — Transparency + compliance
-- [ ] Daily proof-of-reserves snapshot published to a public URL.
-- [ ] Hash-chained audit log (user-verifiable).
-- [ ] Admin freeze / circuit-breaker controls for market events.
+Submit body:
+
+```json
+{
+  "symbol": "BTC-USD",
+  "side": "BUY",
+  "type": "LIMIT",
+  "tif": "GTC",
+  "price": "70000",
+  "quantity": "0.5"
+}
+```
+
+Decimals cross the wire as strings in fixed notation — never numbers.
+The matching core itself uses `rust_decimal`; the wrapper uses
+`decimal.js` so exactness is preserved through every hop.
+
+## WebSocket
+
+```
+GET /ws?token=<jwt>
+```
+
+On connect, the server sends a `HELLO` plus one `BOOK_SNAPSHOT` per
+known symbol. Then, for every engine event, it broadcasts:
+
+```json
+{ "type": "ENGINE_EVENT", "event": { "type": "TRADE", "trade": {...} } }
+{ "type": "BOOK_SNAPSHOT", "symbol": "BTC-USD", "snapshot": {...} }
+```
+
+## CRM integration
+
+The `al-fardan-crm` repo has a `/dashboard/trade` page that hits this
+service directly — same JWT, same user. Set these in the CRM's
+`.env.local`:
+
+```
+NEXT_PUBLIC_TRADING_API_URL=http://localhost:4010
+NEXT_PUBLIC_TRADING_WS_URL=ws://localhost:4010/ws
+```
+
+And ensure `JWT_SECRET` matches on both sides.
 
 ## Design principles
 
@@ -119,13 +161,32 @@ console.log(engine.snapshot('BTC-USD').asks);
    spec. Fix a bug in production, land a test that would have caught it.
 2. **Deterministic.** Same inputs → same outputs. No randomness in the
    engine. Event order is append-only and reproducible.
-3. **Immutable updates.** Orders are never mutated in place. The engine
-   reads, composes a new state, and emits it. Makes the journal trivial.
-4. **No hidden floats.** Everything monetary uses `decimal.js`. The
-   `0.1 + 0.2 !== 0.3` trap is a disqualifying bug for a custodian.
-5. **Single-threaded core.** The engine itself never runs concurrently.
-   Multiplexing happens at the API layer via a queue/actor; this keeps
-   ordering semantics tight.
+3. **No hidden floats.** Rust uses `rust_decimal`, TypeScript uses
+   `decimal.js`, the wire uses strings. The `0.1 + 0.2 !== 0.3` trap is
+   a disqualifying bug for a custodian.
+4. **Single-threaded core.** The engine itself never runs concurrently.
+   Multiplexing happens at the API layer; this keeps ordering semantics
+   tight.
+5. **JWT shared with the CRM.** No second login. If a user has a valid
+   session in the CRM, they can trade.
+
+## Roadmap
+
+### Phase 2 — persistence + clustering
+- [ ] Postgres append-only journal of every `EngineEvent` for replay + audit.
+- [ ] Boot-time replay into a fresh engine so state is recovered exactly.
+- [ ] Cluster mode: symbol-sharded Fastify instances behind an nginx
+      upstream, each owning its own engine.
+
+### Phase 3 — settlement integration
+- [ ] Fireblocks MPC: on TRADE, initiate internal-transfer between user
+      sub-accounts inside a single Fireblocks structure.
+- [ ] Balance + holdings sync back into the CRM's Mongo collections.
+
+### Phase 4 — transparency + compliance
+- [ ] Daily proof-of-reserves snapshot published to a public URL.
+- [ ] Hash-chained audit log (user-verifiable).
+- [ ] Admin freeze / circuit-breaker controls for market events.
 
 ## License
 

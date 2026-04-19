@@ -8,3 +8,13 @@ coverage/
 .vitest/
 .DS_Store
 *.pem
+
+# Rust
+rust/target/
+Cargo.lock.bak
+
+# NAPI build artifacts — the .node binaries are per-triple; each
+# environment builds its own. The generated index.d.ts is
+# platform-independent and IS committed so a fresh clone can
+# typecheck without a Rust toolchain.
+native/*.node

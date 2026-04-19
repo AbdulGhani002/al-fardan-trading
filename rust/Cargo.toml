@@ -1,0 +1,40 @@
+[package]
+name = "al_fardan_trading_core"
+version = "0.1.0"
+edition = "2021"
+description = "Al-Fardan Q9 trading engine — Rust core (matching + order book)."
+license = "UNLICENSED"
+publish = false
+
+[lib]
+# napi-rs compiles us as a cdylib for Node, but we also want rlib so
+# we can run pure-Rust unit tests (cargo test) without touching Node.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# napi bindings for Node addon export
+napi = { version = "2.16", default-features = false, features = ["napi6"] }
+napi-derive = "2.16"
+
+# Fixed-precision decimal (28 significant digits — way more than enough
+# for BTC-to-satoshi + billion-dollar notional). ~16 bytes per value,
+# faster than a boxed bignum and crucially exact.
+rust_decimal = { version = "1.36", features = ["serde-with-str"] }
+rust_decimal_macros = "1.36"
+
+# Monotonic sortable IDs for orders + trades (matches the TS side's ulid).
+ulid = "1.1"
+
+[build-dependencies]
+napi-build = "2.1"
+
+# Release tuning — this is a hot-path library, we want it small + fast.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.test]
+# Keep tests at a reasonable speed; no point over-optimising CI time.
+opt-level = 1
