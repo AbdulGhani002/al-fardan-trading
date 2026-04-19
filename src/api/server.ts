@@ -16,6 +16,8 @@ import { buildAuthHook } from './auth.js';
 import { registerRoutes } from './routes.js';
 import { registerWebSocket } from './ws.js';
 import { EventHub } from './hub.js';
+import { ObservabilityStore } from './store.js';
+import { PersistenceWorker } from './persistence.js';
 
 export async function createServer() {
   const config = loadConfig();
@@ -51,12 +53,33 @@ export async function createServer() {
 
   const engine = new TradingEngine({ stpPolicy: config.stpPolicy });
   const hub = new EventHub();
+  const store = new ObservabilityStore();
+  engine.on((event) => store.absorb(event));
 
   const authHook = buildAuthHook(config.jwtSecret, config.devNoAuth);
-  registerRoutes(app, engine, { authHook });
+  registerRoutes(app, engine, store, { authHook });
   registerWebSocket(app, engine, hub, config);
 
-  return { app, engine, hub, config };
+  // Optional hourly Mongo flush — only enabled when MONGODB_URI is
+  // set. Same URI as the CRM; trades + order snapshots land in the
+  // `trading_trades` + `trading_orders` collections.
+  let persistence: PersistenceWorker | null = null;
+  if (process.env.MONGODB_URI) {
+    persistence = new PersistenceWorker({
+      uri: process.env.MONGODB_URI,
+      ...(process.env.MONGODB_DB_NAME && { dbName: process.env.MONGODB_DB_NAME }),
+      ...(process.env.PERSIST_INTERVAL_MS && {
+        intervalMs: Number(process.env.PERSIST_INTERVAL_MS),
+      }),
+    });
+    await persistence.start(engine);
+  } else {
+    app.log.info(
+      'MONGODB_URI not set — persistence worker disabled (engine still runs, but restarts lose history).',
+    );
+  }
+
+  return { app, engine, hub, store, persistence, config };
 }
 
 async function main() {

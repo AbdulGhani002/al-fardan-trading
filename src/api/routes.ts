@@ -6,18 +6,23 @@
  * the `userId` in the body; orders are always attributed to
  * `req.auth.userId`.
  *
- *   POST   /orders                  submit a new order
- *   DELETE /orders/:symbol/:id      cancel a resting order
- *   GET    /orders/:symbol/:id      look up an order by id
- *   GET    /book/:symbol            top-of-book snapshot
- *   GET    /symbols                 list known symbols
- *   GET    /health                  liveness (unauth)
+ *   POST   /orders                         submit a new order
+ *   DELETE /orders/:symbol/:id             cancel a resting order
+ *   GET    /orders/:symbol/:id             look up an order by id
+ *   GET    /orders/mine                    caller's orders (open/terminal/all)
+ *   GET    /book/:symbol                   top-of-book snapshot
+ *   GET    /trades/:symbol                 recent trade tape (ring buffer)
+ *   GET    /symbols                        list known symbols
+ *   GET    /admin/orders                   all orders (admin only)
+ *   GET    /admin/stats                    engine + store stats (admin only)
+ *   GET    /health                         liveness (unauth)
  */
 
 import Decimal from 'decimal.js';
 import type { FastifyInstance } from 'fastify';
 import type { TradingEngine } from '../core/engine.js';
 import type { SubmitParams } from '../core/engine.js';
+import type { ObservabilityStore } from './store.js';
 import {
   serializeMatchResult,
   serializeOrder,
@@ -45,6 +50,7 @@ function badRequest(msg: string): { error: string; message: string } {
 export function registerRoutes(
   app: FastifyInstance,
   engine: TradingEngine,
+  store: ObservabilityStore,
   opts: { authHook: (req: any, reply: any) => Promise<unknown> },
 ): void {
   // ─── Health (unauth) ──────────────────────────────────────────
@@ -176,5 +182,59 @@ export function registerRoutes(
 
     // GET /symbols
     auth.get('/symbols', async () => ({ symbols: engine.listSymbols() }));
+
+    // GET /orders/mine — caller's orders (default: open only).
+    // `status` query: 'open' | 'terminal' | 'all' (default: 'open')
+    auth.get<{ Querystring: { status?: string; limit?: string } }>(
+      '/orders/mine',
+      async (req) => {
+        const status = normaliseStatus(req.query.status);
+        const limit = Number(req.query.limit ?? 200);
+        const orders = store.ordersForUser(req.auth!.userId, { status, limit });
+        return { orders };
+      },
+    );
+
+    // GET /trades/:symbol — recent trade tape.
+    auth.get<{ Params: { symbol: string }; Querystring: { limit?: string } }>(
+      '/trades/:symbol',
+      async (req) => {
+        const limit = Number(req.query.limit ?? 50);
+        const trades = store.recentTrades(req.params.symbol, limit);
+        return { symbol: req.params.symbol, trades };
+      },
+    );
+
+    // ─── Admin-only ─────────────────────────────────────────────
+    auth.get<{ Querystring: { status?: string; limit?: string } }>(
+      '/admin/orders',
+      async (req, reply) => {
+        if (req.auth!.role !== 'admin') {
+          return reply.code(403).send({ error: 'admin_only' });
+        }
+        const status = normaliseStatus(req.query.status);
+        const limit = Number(req.query.limit ?? 200);
+        return { orders: store.allOrders({ status, limit }) };
+      },
+    );
+
+    auth.get('/admin/stats', async (req, reply) => {
+      if (req.auth!.role !== 'admin') {
+        return reply.code(403).send({ error: 'admin_only' });
+      }
+      return {
+        engine: {
+          symbols: engine.listSymbols(),
+          restingOrders: engine.totalRestingOrders(),
+        },
+        store: store.stats(),
+        uptimeSeconds: Math.floor(process.uptime()),
+      };
+    });
   });
+}
+
+function normaliseStatus(raw: unknown): 'open' | 'terminal' | 'all' {
+  if (raw === 'terminal' || raw === 'all') return raw;
+  return 'open';
 }

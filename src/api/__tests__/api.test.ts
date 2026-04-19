@@ -192,6 +192,89 @@ describe('orders', () => {
   });
 });
 
+describe('trade history & my orders', () => {
+  it('GET /trades/:symbol returns the latest trades after matching', async () => {
+    await fetchJson(`${baseUrl}/orders`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token('maker2')}`,
+      },
+      body: JSON.stringify({
+        symbol: 'HIST-BTC',
+        side: 'SELL',
+        type: 'LIMIT',
+        tif: 'GTC',
+        price: '100',
+        quantity: '1',
+      }),
+    });
+    await fetchJson(`${baseUrl}/orders`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token('taker2')}`,
+      },
+      body: JSON.stringify({
+        symbol: 'HIST-BTC',
+        side: 'BUY',
+        type: 'LIMIT',
+        tif: 'IOC',
+        price: '100',
+        quantity: '1',
+      }),
+    });
+    const { status, body } = await fetchJson(`${baseUrl}/trades/HIST-BTC`, {
+      headers: { authorization: `Bearer ${token('anyone')}` },
+    });
+    expect(status).toBe(200);
+    expect(body.trades).toHaveLength(1);
+    expect(body.trades[0].price).toBe('100');
+  });
+
+  it('GET /orders/mine returns only caller\'s open orders', async () => {
+    await fetchJson(`${baseUrl}/orders`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token('mineuser')}`,
+      },
+      body: JSON.stringify({
+        symbol: 'MINE-ETH',
+        side: 'BUY',
+        type: 'LIMIT',
+        tif: 'GTC',
+        price: '1',
+        quantity: '1',
+      }),
+    });
+    const { body } = await fetchJson(`${baseUrl}/orders/mine`, {
+      headers: { authorization: `Bearer ${token('mineuser')}` },
+    });
+    expect(body.orders.length).toBeGreaterThan(0);
+    expect(body.orders.every((o: { userId: string }) => o.userId === 'mineuser')).toBe(true);
+  });
+});
+
+describe('admin endpoints', () => {
+  it('refuses GET /admin/orders to non-admin', async () => {
+    const { status } = await fetchJson(`${baseUrl}/admin/orders`, {
+      headers: { authorization: `Bearer ${token('alice')}` },
+    });
+    expect(status).toBe(403);
+  });
+
+  it('GET /admin/stats returns engine + store stats for admin', async () => {
+    const { status, body } = await fetchJson(`${baseUrl}/admin/stats`, {
+      headers: { authorization: `Bearer ${token('root', 'admin')}` },
+    });
+    expect(status).toBe(200);
+    expect(body.engine).toBeDefined();
+    expect(body.store).toBeDefined();
+    expect(Array.isArray(body.engine.symbols)).toBe(true);
+  });
+});
+
 describe('websocket', () => {
   it('streams an engine event and a book snapshot after a submit', async () => {
     const wsUrl = baseUrl.replace(/^http/, 'ws') + `/ws?token=${token('wsbob')}`;
