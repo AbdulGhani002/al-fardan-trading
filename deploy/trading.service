@@ -1,0 +1,28 @@
+[Unit]
+Description=Al-Fardan Q9 trading engine (Fastify + Rust core)
+Documentation=https://github.com/AbdulGhani002/al-fardan-trading
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alfardan
+WorkingDirectory=/opt/al-fardan-trading
+ExecStart=/usr/bin/node dist/api/server.js
+EnvironmentFile=/opt/al-fardan-trading/.env
+Restart=on-failure
+RestartSec=5
+# Log to journald so you can `journalctl -u trading -f`
+StandardOutput=journal
+StandardError=journal
+# Don't let matching-engine process swap — keep its pages resident.
+LimitMEMLOCK=infinity
+# Modest sandboxing — the service doesn't need to write outside its
+# working directory or read home dirs.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
