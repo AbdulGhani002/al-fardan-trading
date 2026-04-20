@@ -10,6 +10,7 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
+import Decimal from 'decimal.js';
 import { TradingEngine } from '../core/engine.js';
 import { loadConfig } from './config.js';
 import { buildAuthHook } from './auth.js';
@@ -55,6 +56,48 @@ export async function createServer() {
   const hub = new EventHub();
   const store = new ObservabilityStore();
   engine.on((event) => store.absorb(event));
+
+  // ─── Seed the order books for known symbols ───────────────────────
+  // The Rust engine creates an OrderBook lazily on the first submit(),
+  // so an empty engine lists zero symbols at /symbols — which leaves
+  // the CRM's trade terminal showing an empty dropdown. Seed the
+  // well-known institutional pairs by submitting a far-out-of-money
+  // LIMIT order and immediately cancelling it. The order never rests
+  // visibly but the book is now in the engine's symbol table.
+  //
+  // Override the list with $TRADING_SEED_SYMBOLS (comma-separated) if
+  // the operator wants different pairs.
+  const seedSymbols = (
+    process.env.TRADING_SEED_SYMBOLS ??
+    'BTC/USD,ETH/USD,SOL/USD,BTC/AED,ETH/AED,USDT/USD'
+  )
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const symbol of seedSymbols) {
+    try {
+      const result = engine.submit({
+        userId: 'system-seed',
+        symbol,
+        side: 'BUY',
+        type: 'LIMIT',
+        tif: 'GTC',
+        // Price 0.01 is far below any reasonable institutional market;
+        // won't cross, so it just sits as a resting bid.
+        price: new Decimal('0.01'),
+        quantity: new Decimal('0.00000001'),
+      });
+      const orderId = result?.order?.id;
+      if (orderId) {
+        // Cancel immediately so the seed order isn't visible on the book
+        engine.cancel(symbol, orderId, 'symbol-seed');
+      }
+      app.log.info({ symbol }, 'seeded order book');
+    } catch (err) {
+      app.log.warn({ err, symbol }, 'failed to seed symbol');
+    }
+  }
 
   const authHook = buildAuthHook(config.jwtSecret, config.devNoAuth);
   registerRoutes(app, engine, store, { authHook });
